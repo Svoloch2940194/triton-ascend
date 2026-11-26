@@ -26,6 +26,9 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/Debug.h"
 
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -143,7 +146,7 @@ void MainLoopUnrollPass::runOnOperation() {
     return;
   }
   auto removeTags = llvm::make_scope_exit([&]() {
-    module.walk([](scf::ForOp forOp) { forOp->removeAttr(kMainLoopProbe); });
+    module.walk([](scf::ForOp forOp) { /*forOp->removeAttr(kMainLoopProbe);*/ });
   });
 
   auto mainLoopTags = probeMainLoops(module);
@@ -168,10 +171,73 @@ void MainLoopUnrollPass::runOnOperation() {
   });
 
   for (scf::ForOp forOp : mainLoops) {
+    mlir::IRMapping beforeMapper;
     LDBG("Unrolling main loop by " << factor);
+    auto before = forOp->clone(beforeMapper);
+    llvm::SmallVector<mlir::Value, 4> allocBuffers;
+
+    before->walk([&](mlir::memref::AllocOp allocOp) {
+      mlir::Value allocatedValueInClone = allocOp.getResult();
+        for (auto& pair : beforeMapper.getValueMap()) {
+            if (pair.second == allocatedValueInClone) {
+                allocBuffers.push_back(pair.first);
+                break;
+            }
+        }
+    });
+
+    before->erase();
+
+
     auto unrolled = mlir::loopUnrollByFactor(
         forOp, static_cast<uint64_t>(factor));
 
+    mlir::IRMapping afterMapper;
+    auto after = forOp->clone(afterMapper);
+    llvm::SmallVector<mlir::Value, 4> allowedBuffersInAfter;
+    for (mlir::Value valBefore : allocBuffers) {
+        mlir::Value valAfter = afterMapper.lookupOrNull(valBefore);
+        if (valAfter) {
+            allowedBuffersInAfter.push_back(valAfter);
+        }
+    }
+
+    llvm::SmallVector<mlir::Operation*, 4> allocsToRemove;
+    size_t bufferIndex = 0;
+
+    after->walk([&](mlir::memref::AllocOp allocOpAfter) {
+      mlir::Value valueAfter = allocOpAfter.getResult();
+      
+      bool isAllowed = llvm::is_contained(allowedBuffersInAfter, valueAfter);
+
+      if (!isAllowed) {
+          if (!allowedBuffersInAfter.empty()) {
+            mlir::Value backupValue = allowedBuffersInAfter[bufferIndex];
+            
+            bufferIndex = (bufferIndex + 1) % allowedBuffersInAfter.size();
+
+            LDBG("Cyclically replacing new alloc with existing buffer at index " << bufferIndex);
+            
+            valueAfter.replaceAllUsesWith(backupValue);
+            allocsToRemove.push_back(allocOpAfter.getOperation());
+        } else {
+            forOp->emitWarning() << "allocBuffers is empty! Nowhere to redirect uses.";
+        }
+      }
+    });
+
+    for (mlir::Operation* op : allocsToRemove) {
+      LDBG("Removing new alloc operation: " << *op);
+      op->erase();
+    }
+
+    mlir::IRRewriter rewriter(forOp->getContext());
+    rewriter.setInsertionPoint(forOp);
+    rewriter.insert(after);
+    rewriter.replaceOp(forOp, after->getResults());
+    forOp = mlir::cast<scf::ForOp>(after);
+
+    forOp->dump(); 
     if (failed(unrolled)) {
       // Unrolling is an optimization: keep the original loop and go on.
       forOp->emitWarning() << "[" << DEBUG_TYPE << "] "

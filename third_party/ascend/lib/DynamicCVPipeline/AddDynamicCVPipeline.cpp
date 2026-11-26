@@ -70,6 +70,18 @@
 #endif
 #include "DynamicCVPipeline/Common/FallbackHelper.h"
 
+///===========================MY PASES===========================
+std::unique_ptr<mlir::Pass> createDumpTTAdapterPass();
+std::unique_ptr<Pass> createHoistReductionAcrossStagesPass();
+std::unique_ptr<Pass> createHoistStaticAllocsPass();
+std::unique_ptr<Pass> createReuseUBBuffersPass();
+std::unique_ptr<Pass> createOptimizeUBAllocationsPass();
+std::unique_ptr<Pass> createEliminateRedundantEmptyTensorsPass();
+std::unique_ptr<Pass> createSplitSyncBufferLifetimePass();
+std::unique_ptr<Pass> createCastChainSimplifyPass();
+std::unique_ptr<Pass> createFuseBroadcastIntoArithPass();
+///===========================MY PASES===========================
+
 static constexpr const char *DEBUG_TYPE = "add-dynamic-cv-pipeline";
 static constexpr unsigned MAX_RETRY_TIMES = 2;
 #define DBGS() (llvm::dbgs() << '[' << DEBUG_TYPE << "] ")
@@ -315,22 +327,48 @@ static inline void addPasses(OpPassManager &pm, int mainLoopUnrollFactor = 0) {
   if (mainLoopUnrollFactor > 1) {
     MainLoopUnrollOptions unrollOptions;
     unrollOptions.unrollFactor = mainLoopUnrollFactor;
+    pm.addPass(createDumpTTAdapterPass()); // 1
     pm.addPass(createMainLoopUnrollPass(unrollOptions));
+    pm.addPass(createDumpTTAdapterPass()); // 2
     pm.addPass(createCanonicalizerPass());
+    pm.addPass(createDumpTTAdapterPass()); // 3
   }
   pm.addPass(createPreCheckAvailablePass());
   pm.addPass(createStandardizeOpPass());
   pm.addPass(createPlanComputeBlockPass());
   pm.addPass(createComputeBlockOptPass());
   pm.addPass(createSplitDataflowPass());
+  pm.addPass(createDumpTTAdapterPass()); // 4
   pm.addPass(createAnalyzeDataFlowPass());
+  pm.addPass(createDumpTTAdapterPass()); // 5
   pm.addPass(createAllocMultiCachePass());
+  pm.addPass(createDumpTTAdapterPass()); // 6
   pm.addPass(createAddControlFlowConditionPass());
+  pm.addPass(createDumpTTAdapterPass()); // 7
   pm.addPass(createSeparateMemoryFromComputePass());
+  pm.addPass(createDumpTTAdapterPass()); // 8
   // Must precede createRemoveSsbufAttrPass(): the estimate is driven by the
   // ssbuffer.* attributes that pass strips.
   pm.addPass(createEstimateCVPipelineCostPass());
-  pm.addPass(createRemoveSsbufAttrPass());
+  pm.addPass(createDumpTTAdapterPass()); // 9
+  pm.addPass(createRemoveSsbufAttrPass()); //dont crash
+  pm.addPass(createDumpTTAdapterPass()); // 10
+  pm.addPass(createHoistReductionAcrossStagesPass()); //dont crash
+  pm.addPass(createDumpTTAdapterPass()); // 11
+  pm.addPass(createHoistStaticAllocsPass());
+  pm.addPass(createDumpTTAdapterPass()); // 12
+  pm.addPass(createReuseUBBuffersPass()); // now work 
+  pm.addPass(createDumpTTAdapterPass()); // 13
+  pm.addPass(createOptimizeUBAllocationsPass());  
+  pm.addPass(createDumpTTAdapterPass()); // 14
+  pm.addPass(createEliminateRedundantEmptyTensorsPass());
+  pm.addPass(createDumpTTAdapterPass()); // 15
+  pm.addPass(createSplitSyncBufferLifetimePass());
+  pm.addPass(createDumpTTAdapterPass());  //16
+  pm.addPass(createCastChainSimplifyPass());
+  pm.addPass(createDumpTTAdapterPass());  //17
+  // pm.addPass(createFuseBroadcastIntoArithPass()); // problem 13.5 KB
+  // pm.addPass(createDumpTTAdapterPass());  //18
 }
 
 } // namespace

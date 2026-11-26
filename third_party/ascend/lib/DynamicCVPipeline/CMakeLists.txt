@@ -36,6 +36,16 @@ file(GLOB PRE_CHECK_AVAILABLE_SRC_FILES CONFIGURE_DEPENDS
 )
 
 add_triton_library(DynamicCVPipeline
+  RawBytePoolReusePass.cpp
+  EliminateBroadcastBufferPass.cpp
+  SinkBufferReadsPass.cpp
+  EliminateRedundantEmptyTensorsPass.cpp
+  OptimizeUBAllocationsPass.cpp
+  ReuseUBBuffersPass.cpp
+  HoistStaticAllocsPass.cpp
+  HoistReductionAcrossStagesPass.cpp
+  DumpTTAdapterPass.cpp
+  
   AddDynamicCVPipeline.cpp
   MainLoopUnroll.cpp
   PreCheckAvailable.cpp
