@@ -20,19 +20,9 @@
  * THE SOFTWARE.
  */
 
-#include "DynamicCVPipeline/PlanComputeBlock/ComputeBlockIdManager.h"
-#include "ascend/include/DynamicCVPipeline/Common/SyncWall.h"
-#include "ascend/include/DynamicCVPipeline/Common/Utils.h"
-#include "ascend/include/DynamicCVPipeline/PlanComputeBlock/Common.h"
-#include "ascend/include/DynamicCVPipeline/PlanComputeBlock/Passes.h"
-#include "bishengir/Dialect/Annotation/IR/Annotation.h"
-#include "mlir/Analysis/AliasAnalysis.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/IR/Block.h"
-#include "mlir/IR/Operation.h"
-#include "mlir/Support/LLVM.h"
-#include "mlir/Support/WalkResult.h"
+#include <algorithm>
+#include <memory>
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -41,8 +31,23 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/raw_ostream.h"
-#include <algorithm>
-#include <memory>
+
+#include "mlir/Analysis/AliasAnalysis.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Block.h"
+#include "mlir/IR/Operation.h"
+#include "mlir/Support/LLVM.h"
+#include "mlir/Support/WalkResult.h"
+
+#include "ascend/include/DynamicCVPipeline/Common/SyncWall.h"
+#include "ascend/include/DynamicCVPipeline/Common/Utils.h"
+#include "ascend/include/DynamicCVPipeline/PlanComputeBlock/Common.h"
+#include "ascend/include/DynamicCVPipeline/PlanComputeBlock/Passes.h"
+
+#include "DynamicCVPipeline/PlanComputeBlock/ComputeBlockIdManager.h"
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 
 static constexpr const char *DEBUG_TYPE = "plan-vector-block";
 #define LOG_DEBUG(...)                                                         \
@@ -330,20 +335,18 @@ extractWholeFuseGroup(Block *block,
 
   SetVector<Operation *> toRemove;
   auto *terminator = block->getTerminator();
-  if (llvm::isa_and_present<scf::YieldOp>(terminator) &&
-      isa<scf::ForOp, scf::WhileOp>(block->getParentOp())) {
+  if (llvm::isa_and_present<scf::YieldOp>(terminator)) {
     for (auto *op : nowFuseGroup) {
-      auto walkResult = op->walk(
-          [block, terminator, &bm, &nowFuseGroup](Operation *nestedOp) {
-            for (auto operand : nestedOp->getOperands()) {
-              auto *defOp = getLoopCarriedDefOp(operand, block);
-              if (defOp && bm.getBlockIdByOp(defOp) == -1 &&
-                  !llvm::is_contained(nowFuseGroup, defOp)) {
-                return WalkResult::interrupt();
-              }
-            }
-            return WalkResult::advance();
-          });
+      auto walkResult = op->walk([&](Operation *nestedOp) {
+        for (auto operand : nestedOp->getOperands()) {
+          auto *defOp = getLoopCarriedDefOp(operand, block);
+          if (defOp && bm.getBlockIdByOp(defOp) == -1 &&
+              !llvm::is_contained(nowFuseGroup, defOp)) {
+            return WalkResult::interrupt();
+          }
+        }
+        return WalkResult::advance();
+      });
       if (walkResult.wasInterrupted()) {
         collectAllUsersInFuseGroup(op, nowFuseGroup, toRemove);
       }
@@ -404,6 +407,53 @@ static void evictAndRestoreState(
   }
 }
 
+// The cube-adjacent cuts split a wave into the ops that feed the cube
+// boundary (kept) and the rest (evicted, re-enter the next wave). That split
+// is blind to loop-carried tensor iter_args: a direct reader of an iter_arg
+// (e.g. the FA2 rescale `arith.subf %m_old, %m_new`) can be evicted while the
+// op that defines the yielded update -- its loop-carried def, e.g. the
+// running-max `scf.if` -- is kept, or vice versa. AnalyzeArgs requires every
+// tensor iter_arg's direct readers to share a block with its update-def op,
+// so a pair split by the cut forces the module to fall back out of the
+// dynamic CV pipeline.
+//
+// Re-pair them before the evict step. Pairs are evaluated against the
+// pre-pull keep set and all pulls are applied afterwards, so no pair can
+// demand both sides. A pair left evicted together is safe: it re-enters the
+// next wave as one candidate and this guard fires again if a later cut splits
+// it (block ids are only minted after the cut, so pairing is monotone).
+// Pulling an op only changes which id its sync-free segment receives; the
+// per-segment id minting below cannot be made to straddle a sync by this.
+static void enforceIterArgPairing(
+    Block *block, SetVector<Operation *> &keepOps,
+    const SmallVector<Operation *> &fuseGroup) {
+  SmallVector<Operation *> toPull;
+  for (Operation *child : fuseGroup) {
+    child->walk([&](Operation *nestedOp) {
+      for (Value operand : nestedOp->getOperands()) {
+        // Only tensor iter_args are constrained by AnalyzeArgs. The
+        // getOwner() == block test inside getLoopCarriedArgIndex also excludes
+        // induction vars and outer-loop args seen from nested blocks.
+        if (!isa<RankedTensorType>(operand.getType()))
+          continue;
+        Operation *defOp = getLoopCarriedDefOp(operand, block);
+        if (!defOp || defOp == child || !llvm::is_contained(fuseGroup, defOp))
+          continue;
+        bool readerKept = keepOps.contains(child);
+        bool defKept = keepOps.contains(defOp);
+        if (readerKept == defKept)
+          continue;
+        // The reader follows its update; the update follows a reader that
+        // already feeds the cube boundary.
+        toPull.push_back(defKept ? child : defOp);
+      }
+      return WalkResult::advance();
+    });
+  }
+  for (Operation *op : toPull)
+    keepOps.insert(op);
+}
+
 void refineFuseGroup(Block *block, SmallVector<Operation *> &nowFuseGroup,
                      DenseMap<Operation *, bool> &visited,
                      SmallVector<Operation *> &candidates,
@@ -437,6 +487,10 @@ void refineFuseGroup(Block *block, SmallVector<Operation *> &nowFuseGroup,
 
   // 4. Collect keepOps transitively (data + memory + loop-carried deps)
   auto keepOps = collectKeepOpsToCube(block, toProcess, nowFuseGroup, memGraph);
+
+  // 4a. Keep loop-carried tensor iter_arg update/read pairs on one side of
+  //     the cut (see enforceIterArgPairing).
+  enforceIterArgPairing(block, keepOps, nowFuseGroup);
 
   // 5. Remove non-kept ops from fuseGroup and restore BFS state
   evictAndRestoreState(block, keepOps, nowFuseGroup, visited, candidates,
@@ -527,6 +581,8 @@ void reverseRefineFuseGroup(Block *block,
   // 3. Collect keepOps transitively (data + memory + loop-carried deps)
   auto keepOps =
       collectKeepOpsFromCube(block, toProcess, nowFuseGroup, memGraph);
+  // Same pairing guard as in refineFuseGroup (see enforceIterArgPairing).
+  enforceIterArgPairing(block, keepOps, nowFuseGroup);
   // 4. Remove non-kept ops from fuseGroup and restore BFS state
   evictAndRestoreState(block, keepOps, nowFuseGroup, visited, candidates,
                        indegree, memGraph);
@@ -638,6 +694,11 @@ void PlanVectorBlockPass::runOnOperation() {
   // 2. search blocks in topo order and assign block id for each block
   auto result =
       moduleOp.walk<WalkOrder::PreOrder>([&](Block *block) -> WalkResult {
+        // Packed scope units are atomic and already carry their core type;
+        // never assign block ids to the ops nested inside them.
+        if (isa_and_nonnull<scope::ScopeOp>(block->getParentOp())) {
+          return WalkResult::skip();
+        }
         if (bm.shouldInheritFromParent(block, CoreType::VECTOR_ONLY)) {
           LOG_DEBUG("Inherit from parentOp: " << block->getParentOp() << "\n");
           if (llvm::failed(bm.inheritFromParent(block))) {

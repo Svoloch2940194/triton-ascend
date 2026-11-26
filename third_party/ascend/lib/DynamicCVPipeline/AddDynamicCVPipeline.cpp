@@ -39,8 +39,11 @@
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Support/WalkResult.h"
 #include "llvm/Support/Debug.h"
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <optional>
+#include <thread>
 
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition.h"
 #include "ascend/include/DynamicCVPipeline/AllocMultiCache.h"
@@ -245,6 +248,31 @@ int getVariantCount() {
   return value;
 }
 
+/// How many candidates the search scores at once.
+///
+/// The candidates are independent, so scoring them at once trades memory for
+/// the sum of their run times. One, the default, is the historical serial
+/// search, and it stays the path a search is debugged on: with one worker a
+/// failure is the one the pipeline ran, and the report comes out in seed
+/// order with nothing to replay. A number is a ceiling, not a request -- the
+/// search caps it at the number of candidates, since an idle worker is a
+/// worker that only costs to start.
+constexpr const char *kVariantThreadsEnvVar = "TRITON_ASCEND_CV_VARIANT_THREADS";
+
+int getVariantThreadCount() {
+  const char *env = std::getenv(kVariantThreadsEnvVar);
+  if (!env) {
+    return 1;
+  }
+  int value = 0;
+  if (llvm::StringRef(env).getAsInteger(10, value) || value < 1) {
+    llvm::errs() << "[" << DEBUG_TYPE << "] " << kVariantThreadsEnvVar << "='"
+                 << env << "' is not a positive number; ignored\n";
+    return 1;
+  }
+  return value;
+}
+
 /// Swallows everything written to stdout and stderr while it is alive.
 ///
 /// A trial run drives the whole pipeline, and the pipeline is talkative: debug
@@ -371,6 +399,170 @@ static inline void addPasses(OpPassManager &pm, int mainLoopUnrollFactor = 0) {
   // pm.addPass(createDumpTTAdapterPass());  //18
 }
 
+static inline void addEarlyPasses(OpPassManager &pm,
+                                  int mainLoopUnrollFactor = 0) {
+  if (mainLoopUnrollFactor > 1) {
+    MainLoopUnrollOptions unrollOptions;
+    unrollOptions.unrollFactor = mainLoopUnrollFactor;
+    pm.addPass(createMainLoopUnrollPass(unrollOptions));
+    pm.addPass(createCanonicalizerPass());
+  }
+  pm.addPass(createPreCheckAvailablePass());
+  pm.addPass(createStandardizeOpPass());
+  pm.addPass(createPlanComputeBlockPass());
+}
+
+static inline void addLatePasses(OpPassManager &pm) {
+  pm.addPass(createComputeBlockOptPass());
+  pm.addPass(createSplitDataflowPass());
+  pm.addPass(createAnalyzeDataFlowPass());
+  pm.addPass(createAllocMultiCachePass());
+  pm.addPass(createAddControlFlowConditionPass());
+  pm.addPass(createSeparateMemoryFromComputePass());
+  pm.addPass(createEstimateCVPipelineCostPass());
+  pm.addPass(createRemoveSsbufAttrPass());
+}
+
+/// The result of one candidate: its score, or the reason it was not scored.
+/// Everything here is a plain number, which is what makes the result safe to
+/// hand back from a worker to the thread that ranks it.
+struct VariantScore {
+  int64_t seed = 0;
+  bool accepted = false;
+  int64_t cost = 0;
+  int64_t second = 0;
+  int64_t ubBytes = 0;
+  int64_t ubCapacity = 0;
+  int64_t depth = 0;
+  int64_t stages = 0;
+  int errCode = 0;
+};
+
+/// Load into the context everything a trial's PassManager would register on
+/// its own, before the search fans out into threads.
+///
+/// PassManager::run starts by appending the pipeline's dependent dialects to
+/// the context's registry and loading whichever of them are missing. That is
+/// the one place a trial writes to state the other trials are reading: the
+/// registry is not behind the context's locks, and neither is the table of
+/// loaded dialects it feeds. The pipeline is fixed, so one pre-load of
+/// everything it declares is enough; after it, each trial's PassManager finds
+/// the registry already a superset of its own needs and leaves both
+/// structures alone, and what the trials share is only the context's locked
+/// state.
+void prepareVariantSearchDialects(MLIRContext *context,
+                                 int mainLoopUnrollFactor) {
+  OpPassManager searchPM(ModuleOp::getOperationName());
+  addPasses(searchPM, mainLoopUnrollFactor);
+  DialectRegistry dependentDialects;
+  searchPM.getDependentDialects(dependentDialects);
+  context->appendDialectRegistry(dependentDialects);
+  for (StringRef name : dependentDialects.getDialectNames()) {
+    context->getOrLoadDialect(name);
+  }
+}
+
+/// Run the whole pipeline once for one seed, on a private copy of the
+/// untouched input, and read back whatever the estimate wrote.
+///
+/// The trial is the unit the search parallelises: it clones, it builds the
+/// pipeline, it scores, and it discards. The IR it works on never leaves the
+/// thread that runs it, and the caller's module is never touched, which is
+/// what makes several of them legal at once. The measurement is the one the
+/// serial search took by hand: the total, the bound that decided ties, and
+/// the two figures the baseline guards are written against.
+VariantScore runVariantTrial(MLIRContext *context, ModuleOp moduleBackup,
+                            int mainLoopUnrollFactor, int64_t seed,
+                            llvm::DenseMap<uint64_t, int64_t> &minSeedByHash,
+                            std::mutex &trialMutex) {
+  VariantScore score;
+  score.seed = seed;
+
+  OpBuilder builder(context);
+  ModuleOp attempt = [&] {
+    std::lock_guard<std::mutex> lock(trialMutex);
+    return moduleBackup.clone();
+  }();
+  attempt->setAttr(CVPipeline::kReorderSeed, builder.getI64IntegerAttr(seed));
+  attempt->setAttr(mlir::triton::kCVPipelineCostQuiet, builder.getUnitAttr());
+
+  PassManager earlyTrial(context, attempt.getOperationName());
+  addEarlyPasses(earlyTrial, mainLoopUnrollFactor);
+  const bool earlyRan =
+      succeeded(earlyTrial.run(attempt.getOperation())) &&
+      !CVPipeline::hasFallbackAttr(attempt);
+  if (earlyRan) {
+    if (auto hashAttr =
+            attempt->getAttrOfType<IntegerAttr>("ssbuffer.variant_hash")) {
+      const uint64_t sig = static_cast<uint64_t>(hashAttr.getInt());
+      std::lock_guard<std::mutex> lock(trialMutex);
+      auto [it, inserted] = minSeedByHash.try_emplace(sig, seed);
+      if (!inserted) {
+        if (seed > it->second) {
+          // -5: duplicate block partition already explored by an earlier seed.
+          score.errCode = -5;
+          attempt->destroy();
+          return score;
+        }
+        it->second = seed;
+      }
+    }
+  }
+
+  PassManager lateTrial(context, attempt.getOperationName());
+  addLatePasses(lateTrial);
+  const bool ran =
+      earlyRan &&
+      succeeded(lateTrial.run(attempt.getOperation())) &&
+      !CVPipeline::hasFallbackAttr(attempt);
+  if (!ran) {
+    auto codeAttr =
+        attempt->getAttrOfType<IntegerAttr>(CVPipeline::ERRCODE_ATTR);
+    // -1: the pipeline declined without saying why.
+    score.errCode = codeAttr ? static_cast<int>(codeAttr.getInt()) : -1;
+  } else {
+    auto costAttr = attempt->getAttrOfType<IntegerAttr>(
+        mlir::triton::kCVPipelineEstimatedCycles);
+    if (!costAttr) {
+      // -2: it compiled, but produced no estimate to rank it by.
+      score.errCode = -2;
+    } else {
+      score.accepted = true;
+      score.cost = costAttr.getInt();
+      auto resourceAttr = attempt->getAttrOfType<IntegerAttr>(
+          mlir::triton::kCVPipelineCostResource);
+      auto recurrenceAttr = attempt->getAttrOfType<IntegerAttr>(
+          mlir::triton::kCVPipelineCostRecurrence);
+      // Falling back to the total itself makes every tie compare equal,
+      // which is exactly the behaviour before the second bound existed.
+      score.second =
+          resourceAttr && recurrenceAttr
+              ? std::min(resourceAttr.getInt(), recurrenceAttr.getInt())
+              : score.cost;
+      if (auto ubAttr = attempt->getAttrOfType<IntegerAttr>(
+              mlir::triton::kCVPipelineCostUBPeak)) {
+        score.ubBytes = ubAttr.getInt();
+      }
+      if (auto stageAttr = attempt->getAttrOfType<IntegerAttr>(
+              mlir::triton::kCVPipelineCostPipelineStages)) {
+        score.stages = stageAttr.getInt();
+      }
+      if (auto capAttr = attempt->getAttrOfType<IntegerAttr>(
+              mlir::triton::kCVPipelineCostUBCapacity)) {
+        score.ubCapacity = capAttr.getInt();
+      }
+      if (auto depthAttr = attempt->getAttrOfType<IntegerAttr>(
+              mlir::triton::kCVPipelineCostPipelineDepth)) {
+        score.depth = depthAttr.getInt();
+      }
+    }
+  }
+  // The clone is the trial's, and its one reference is here: dropping it
+  // releases the whole tree the pipeline built inside it.
+  attempt->destroy();
+  return score;
+}
+
 } // namespace
 
 // must collect all sub-passes since they now are not added to pipeline
@@ -412,13 +604,109 @@ void AddDynamicCVPipelinePass::runOnOperation() {
   // seed is compiled once more at the end with the estimate allowed to speak,
   // so the module that survives and the report that describes it are the same
   // compilation rather than two that happen to agree.
+  //
+  // The candidates are independent: each trial starts from the untouched
+  // input and publishes only its score, so several of them may run at once
+  // and the wall clock is the slowest candidate instead of the sum of them
+  // all. The only state a trial shares with the others is the context -- the
+  // IR it works on never leaves the thread that runs it -- and the dialect
+  // pre-load below takes care of the one place a trial would still write to
+  // it.
   const int variantCount = getVariantCount();
   if (variantCount > 1) {
+    prepareVariantSearchDialects(&getContext(), this->mainLoopUnrollFactor);
+
+    // How many trials to score at once. A context with multithreading
+    // switched off runs the same code one candidate at a time.
+    const int requestedThreads = getVariantThreadCount();
+    const bool threadingEnabled = getContext().isMultithreadingEnabled();
+    const int threadCount =
+        (requestedThreads > 1 && threadingEnabled)
+            ? std::min(requestedThreads, variantCount)
+            : 1;
+    if (requestedThreads > 1 && threadCount == 1) {
+      llvm::errs() << "[" << DEBUG_TYPE
+                   << "]   scoring one candidate at a time (the context's"
+                      " multithreading is off)\n";
+    }
+    llvm::errs() << "[" << DEBUG_TYPE << "] variant search: trying "
+                 << variantCount << " operation orderings";
+    if (threadCount > 1) {
+      llvm::errs() << " on " << threadCount << " thread(s)";
+    }
+    llvm::errs() << "\n";
+
+    const std::optional<int64_t> ubSlack = getUBSlackBytes();
+    const std::optional<int64_t> stageSlack = getStageSlack();
+    SmallVector<VariantScore> scores(variantCount);
+    llvm::DenseMap<uint64_t, int64_t> minSeedByHash;
+    std::mutex trialMutex;
+
+    {
+      // Nothing a trial prints is worth reading: it describes IR that is
+      // about to be discarded, and with several trials at once the
+      // interleaving is noise even where a single line would have made
+      // sense. The estimate is asked to stay quiet, and the rest of the
+      // pipeline is silenced at the descriptor. The redirection is
+      // process-wide, which is why there is one silencer for the whole
+      // phase rather than one per thread: two silencers would undo each
+      // other.
+      OutputSilencer hush;
+      if (threadCount > 1) {
+        // Run seed 0 first so the baseline reference is established deterministically.
+        scores[0] = runVariantTrial(&getContext(), moduleBackup,
+                                    this->mainLoopUnrollFactor, 0,
+                                    minSeedByHash, trialMutex);
+        // The workers are plain std::thread rather than a borrow from the
+        // context's pool: that pool is sized for the machine, and how many
+        // candidates are scored at once is a property of the search. (The
+        // standalone llvm::ThreadPool has been removed from recent LLVM, so
+        // the search carries its own tiny pool: a counter, a vector of
+        // threads, and a join.)
+        std::atomic<int64_t> nextSeed(1);
+        SmallVector<std::thread> workers;
+        workers.reserve(threadCount);
+        for (int worker = 0; worker < threadCount; ++worker) {
+          workers.emplace_back([&] {
+            for (;;) {
+              const int64_t seed = nextSeed.fetch_add(1);
+              if (seed >= variantCount) {
+                break;
+              }
+              scores[seed] = runVariantTrial(&getContext(), moduleBackup,
+                                             this->mainLoopUnrollFactor, seed,
+                                             minSeedByHash,
+                                             trialMutex);
+            }
+          });
+        }
+        for (auto &worker : workers) {
+          worker.join();
+        }
+      } else {
+        for (int64_t seed = 0; seed < variantCount; ++seed) {
+          scores[seed] =
+              runVariantTrial(&getContext(), moduleBackup,
+                              this->mainLoopUnrollFactor, seed,
+                              minSeedByHash,
+                              trialMutex);
+        }
+      }
+    }
+
+    // The ranking is a function of the scores alone, so it runs here, in
+    // seed order, no matter in which order the trials came back. The two
+    // baseline guards are applied in this replay rather than inside the
+    // trials: the baseline is seed 0's own numbers, which do not exist until
+    // seed 0 is back, and in a parallel search the other trials are long
+    // finished by then. Seed 0 always passes its own baseline, so the replay
+    // makes exactly the comparisons the serial search made.
     int64_t bestSeed = -1;
     int64_t bestCost = 0;
     // The bound the total did not come from, for the winner. Used only to
     // separate candidates whose totals tie.
     int64_t bestSecond = 0;
+    int64_t bestUBBytes = 0;
     int64_t worstCost = 0;
     int64_t usable = 0;
     // How often the second bound was what decided. A search that never used it
@@ -450,17 +738,24 @@ void AddDynamicCVPipelinePass::runOnOperation() {
     // Ordered by the first two, so the trailing fields are carried along rather
     // than compared: seed is unique and stages is a diagnostic.
     SmallVector<std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t>> ranked;
-    const std::optional<int64_t> ubSlack = getUBSlackBytes();
-    const std::optional<int64_t> stageSlack = getStageSlack();
-    // Set by seed 0, the untouched pipeline, which the loop below reaches
-    // first. Everything after it is judged against these.
+    // Set by seed 0, the untouched pipeline. Everything after it is judged
+    // against these.
     std::optional<int64_t> baselineUBPeak;
     std::optional<int64_t> baselineDepth;
     // Derived from the baseline when TRITON_ASCEND_CV_UB_SLACK_BYTES says
     // nothing: the room to spend is what the baseline leaves unused.
     int64_t ubAllowance = 0;
-    llvm::errs() << "[" << DEBUG_TYPE << "] variant search: trying "
-                 << variantCount << " operation orderings\n";
+    if (scores[0].accepted) {
+      baselineUBPeak = scores[0].ubBytes;
+      baselineDepth = scores[0].depth;
+      // What the baseline leaves unused, unless the caller named a figure.
+      // A baseline that already fills the buffer yields zero and admits only
+      // candidates that hold no more than it does -- the right answer, and
+      // the one flash attention gives at 128x128.
+      ubAllowance = ubSlack ? *ubSlack
+                            : std::max<int64_t>(0, scores[0].ubCapacity -
+                                                          scores[0].ubBytes);
+    }
 
     // Why the rejected candidates were rejected, counted by error code. A
     // search that keeps nothing is otherwise indistinguishable from one that
@@ -477,134 +772,53 @@ void AddDynamicCVPipelinePass::runOnOperation() {
     };
 
     for (int64_t seed = 0; seed < variantCount; ++seed) {
-      bool accepted = false;
-      int64_t cost = 0;
-      int64_t second = 0;
-      int64_t ubBytes = 0;
-      int64_t ubCapacity = 0;
-      int64_t depth = 0;
-      // Reported, not guarded: the estimate already charges the fill and drain
-      // these stages cost, so a deep candidate pays in its own score. Carried
-      // here because when a candidate is expensive this is usually the reason,
-      // and the summary is the only place showing several candidates at once.
-      int64_t stages = 0;
-      int errCode = 0;
+      VariantScore &score = scores[seed];
 
-      {
-        // Nothing the trial prints is worth reading: it describes IR that is
-        // about to be discarded. The estimate is asked to stay quiet, and the
-        // rest of the pipeline is silenced at the descriptor.
-        OutputSilencer hush;
-
-        // Every attempt starts from the untouched input: the pipeline rewrites
-        // the module in place, so a candidate must not be built on the
-        // previous one's output.
-        ModuleOp attempt(moduleBackup->clone());
-        restoreModuleFromBackup(moduleOp, attempt);
-        attempt->destroy();
-
-        moduleOp->setAttr(CVPipeline::kReorderSeed,
-                          builder.getI64IntegerAttr(seed));
-        moduleOp->setAttr(mlir::triton::kCVPipelineCostQuiet,
-                          builder.getUnitAttr());
-
-        PassManager trial(&getContext(), moduleOp.getOperationName());
-        buildPipeline(trial);
-        const bool ran = !failed(runPipeline(trial, moduleOp)) &&
-                         !CVPipeline::hasFallbackAttr(moduleOp);
-        auto costAttr = moduleOp->getAttrOfType<IntegerAttr>(
-            mlir::triton::kCVPipelineEstimatedCycles);
-        if (ran && costAttr) {
-          accepted = true;
-          cost = costAttr.getInt();
-          auto resourceAttr = moduleOp->getAttrOfType<IntegerAttr>(
-              mlir::triton::kCVPipelineCostResource);
-          auto recurrenceAttr = moduleOp->getAttrOfType<IntegerAttr>(
-              mlir::triton::kCVPipelineCostRecurrence);
-          // Falling back to the total itself makes every tie compare equal,
-          // which is exactly the behaviour before the second bound existed.
-          second = resourceAttr && recurrenceAttr
-                       ? std::min(resourceAttr.getInt(), recurrenceAttr.getInt())
-                       : cost;
-          if (auto ubAttr = moduleOp->getAttrOfType<IntegerAttr>(
-                  mlir::triton::kCVPipelineCostUBPeak)) {
-            ubBytes = ubAttr.getInt();
-          }
-          if (auto stageAttr = moduleOp->getAttrOfType<IntegerAttr>(
-                  mlir::triton::kCVPipelineCostPipelineStages)) {
-            stages = stageAttr.getInt();
-          }
-          // -3: it compiled and scored, but holds more Unified Buffer live than
-          // the baseline plus what the caller allowed. Counted as a rejection
-          // rather than ranked, so the summary shows how much of the search
-          // this threw away -- and if that is most of it, the answer for this
-          // kernel is that the partition axis has no room, which is worth
-          // seeing rather than inferring from a winner that will not build.
-          if (auto capAttr = moduleOp->getAttrOfType<IntegerAttr>(
-                  mlir::triton::kCVPipelineCostUBCapacity)) {
-            ubCapacity = capAttr.getInt();
-          }
-          if (auto depthAttr = moduleOp->getAttrOfType<IntegerAttr>(
-                  mlir::triton::kCVPipelineCostPipelineDepth)) {
-            depth = depthAttr.getInt();
-          }
-          // -3: it holds more Unified Buffer live than the baseline plus the
-          // room the baseline left unused. Both guards below run against the
-          // baseline rather than against an absolute, so nothing here is fitted
-          // to a kernel; the baseline itself always passes, having set the
-          // reference, so the worst a wrong estimate can do is return it.
-          if (baselineUBPeak && ubBytes > *baselineUBPeak + ubAllowance) {
-            accepted = false;
-            errCode = -3;
-          }
-          // -4: the software pipeline was cut into more stages than the
-          // baseline's, which the binary compiler refuses as a prologue that
-          // reads a buffer before its first write.
-          if (accepted && baselineDepth &&
-              depth > *baselineDepth + stageSlack.value_or(0)) {
-            accepted = false;
-            errCode = -4;
-          }
-        } else if (!ran) {
-          auto codeAttr =
-              moduleOp->getAttrOfType<IntegerAttr>(CVPipeline::ERRCODE_ATTR);
-          // -1: the pipeline declined without saying why.
-          errCode = codeAttr ? static_cast<int>(codeAttr.getInt()) : -1;
-        } else {
-          // -2: it compiled, but produced no estimate to rank it by.
-          errCode = -2;
-        }
+      // -3: it compiled and scored, but holds more Unified Buffer live than
+      // the baseline plus what the caller allowed. Counted as a rejection
+      // rather than ranked, so the summary shows how much of the search this
+      // threw away -- and if that is most of it, the answer for this kernel
+      // is that the partition axis has no room, which is worth seeing rather
+      // than inferring from a winner that will not build. Both guards below
+      // run against the baseline rather than against an absolute, so nothing
+      // here is fitted to a kernel; the baseline itself always passes, having
+      // set the reference, so the worst a wrong estimate can do is return it.
+      if (score.accepted && baselineUBPeak &&
+          score.ubBytes > *baselineUBPeak + ubAllowance) {
+        score.accepted = false;
+        score.errCode = -3;
+      }
+      // -4: the software pipeline was cut into more stages than the
+      // baseline's, which the binary compiler refuses as a prologue that
+      // reads a buffer before its first write.
+      if (score.accepted && baselineDepth &&
+          score.depth > *baselineDepth + stageSlack.value_or(0)) {
+        score.accepted = false;
+        score.errCode = -4;
       }
 
-      if (!accepted) {
-        countFailure(errCode);
+      if (!score.accepted) {
+        countFailure(score.errCode);
         continue;
       }
 
       ++usable;
       if (seed == 0) {
-        baselineUBPeak = ubBytes;
-        baselineDepth = depth;
-        // What the baseline leaves unused, unless the caller named a figure.
-        // A baseline that already fills the buffer yields zero and admits only
-        // candidates that hold no more than it does -- the right answer, and
-        // the one flash attention gives at 128x128.
-        ubAllowance = ubSlack ? *ubSlack
-                              : std::max<int64_t>(0, ubCapacity - ubBytes);
-        llvm::errs() << "[" << DEBUG_TYPE << "]   baseline: " << ubBytes
+        llvm::errs() << "[" << DEBUG_TYPE << "]   baseline: " << score.ubBytes
                      << " bytes of unified buffer live against a capacity of "
-                     << ubCapacity << ", buffer factor " << depth << ", "
-                     << stages << " pipeline stage(s)"
+                     << score.ubCapacity << ", buffer factor " << score.depth
+                     << ", " << score.stages << " pipeline stage(s)"
                      << "; candidates may spend " << ubAllowance
                      << " more byte(s) and " << stageSlack.value_or(0)
                      << " more buffer factor(s). Stage count is not guarded:"
                      << " the fill and drain it costs are charged in the"
                      << " estimate, so a deeper candidate has to earn it\n";
       }
-      distinctCosts.insert({cost, second});
-      ranked.push_back({cost, second, ubBytes, seed, stages});
-      if (worstCost < cost) {
-        worstCost = cost;
+      distinctCosts.insert({score.cost, score.second});
+      ranked.push_back({score.cost, score.second, score.ubBytes, seed,
+                        score.stages});
+      if (worstCost < score.cost) {
+        worstCost = score.cost;
       }
       // Order by the total, and by the other bound only when the totals cannot
       // be told apart. The two bounds are not interchangeable -- the total is
@@ -613,26 +827,31 @@ void AddDynamicCVPipelinePass::runOnOperation() {
       bool improves = bestSeed < 0;
       bool byTieBreak = false;
       if (!improves) {
-        if (totalsAreTied(cost, bestCost)) {
+        if (totalsAreTied(score.cost, bestCost)) {
           ++tiedCandidates;
-          improves = second < bestSecond;
+          if (totalsAreTied(score.second, bestSecond)) {
+            improves = score.ubBytes < bestUBBytes;
+          } else {
+            improves = score.second < bestSecond;
+          }
           byTieBreak = improves;
         } else {
-          improves = cost < bestCost;
+          improves = score.cost < bestCost;
         }
       }
       if (improves) {
         bestSeed = seed;
-        bestCost = cost;
-        bestSecond = second;
+        bestCost = score.cost;
+        bestSecond = score.second;
+        bestUBBytes = score.ubBytes;
         if (byTieBreak) {
           ++tieBreaks;
         }
-        llvm::errs() << "[" << DEBUG_TYPE << "]   seed " << seed << ": " << cost
-                     << " cycles";
+        llvm::errs() << "[" << DEBUG_TYPE << "]   seed " << seed << ": "
+                     << bestCost << " cycles";
         if (byTieBreak) {
           llvm::errs() << " (tied on the total; won on the other bound at "
-                       << second << ")";
+                       << bestSecond << ")";
         }
         llvm::errs() << " (best so far)\n";
       }
@@ -706,6 +925,9 @@ void AddDynamicCVPipelinePass::runOnOperation() {
                      << baselineDepth.value_or(0)
                      << ", which the binary compiler refuses as a prologue that"
                         " reads a buffer before its first write\n";
+      } else if (entry.first == -5) {
+        llvm::errs() << "an identical block partition to an earlier seed"
+                        " (short-circuited after PlanComputeBlock)\n";
       } else {
         llvm::errs() << "error code " << entry.first << "\n";
       }
